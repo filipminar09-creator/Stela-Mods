@@ -462,10 +462,7 @@ mod tests {
         // An image without that stack, or one where it only shows frames,
         // still stops before erasing anything and names the AMD adapter.
         let stop = install_stop_unless(&[amd], |_| false).unwrap();
-        assert!(
-            stop.ends_with(&none(&[amd])),
-            "{stop}"
-        );
+        assert!(stop.ends_with(&none(&[amd])), "{stop}");
         assert!(stop.contains("AMD display adapter at 0000:03:00.0 (device 7590)"));
         // The predicate never makes an NVIDIA GPU count: those go by chip.
         assert!(install_stop_unless(&[pascal], |_| true).is_some());
