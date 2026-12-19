@@ -528,12 +528,16 @@ enum Gpu {
 }
 
 /// stela-boot's features for an image with its Mesa drivers: NVK over
-/// nouveau, and, outside a release, amdgpu. Which GPUs draw is then the
-/// image's own detection: AMD's stack gives RADV where `gpu nvk` built it
-/// (`stela_vulkan_amd`), and otherwise its GPUs show frames another GPU
-/// draws. A release leaves the AMD port and its firmware out.
-pub(crate) fn linked_features(release: bool) -> &'static str {
-    if release { "nvk" } else { "nvk,amdgpu" }
+/// nouveau, and amdgpu. Which GPUs draw is then the image's own detection:
+/// AMD's stack gives RADV where `gpu nvk` built it (`stela_vulkan_amd`), and
+/// otherwise its GPUs show frames another GPU draws.
+///
+/// Upstream left the AMD port out of releases. This fork's AMD test builds
+/// (branch `mod/amd-gpu`) ship it in releases too, so AMD testers get a
+/// download: a release holds amdgpu beside NVK, as a development image does,
+/// and RADV is a driver a release must hold (`RADV` in `gpu/nvk.rs`).
+pub(crate) fn linked_features(_release: bool) -> &'static str {
+    "nvk,amdgpu"
 }
 
 fn build_for_boot(release: bool, diagnostics: bool, gpu: Gpu) -> Result<PathBuf> {

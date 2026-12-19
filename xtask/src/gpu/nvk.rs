@@ -218,8 +218,10 @@ pub(super) const RADV: Driver = Driver {
     )],
     options: &["-Damd-use-llvm=false"],
     host_tools: true,
-    // A release image holds no amdgpu, so none of its GPUs asks for RADV.
-    released: false,
+    // This fork's AMD test builds ship amdgpu in releases (`linked_features`
+    // in `boot.rs`), so a release without RADV would leave every AMD GPU
+    // showing nothing: fail the release instead.
+    released: true,
     model: "radv_query.c",
     stand_ins: &["radv_nir_options", "radv_submit"],
     libraries: &[&LIBDRM_AMDGPU],

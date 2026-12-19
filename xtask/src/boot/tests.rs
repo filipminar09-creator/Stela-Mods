@@ -551,13 +551,14 @@ fn the_host_vfct_goes_to_the_run_only_when_it_holds_a_lent_gpus_video_bios() {
 }
 
 #[test]
-fn a_release_image_leaves_the_amd_port_out() {
-    // A development image holds amdgpu beside NVK; a release holds NVK
-    // alone, and stela-boot has no other GPU feature to choose.
+fn a_release_image_holds_the_amd_port_beside_nvk() {
+    // This fork's AMD test builds ship amdgpu in releases too: a release
+    // holds it beside NVK as a development image does, and stela-boot has
+    // no other GPU feature to choose.
     assert_eq!(linked_features(false), "nvk,amdgpu");
-    assert_eq!(linked_features(true), "nvk");
+    assert_eq!(linked_features(true), "nvk,amdgpu");
     let manifest = include_str!("../../../crates/stela-boot/Cargo.toml");
-    for feature in linked_features(false).split(',') {
+    for feature in linked_features(true).split(',') {
         assert!(
             manifest
                 .lines()

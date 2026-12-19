@@ -3,12 +3,16 @@
 # So the chain runs: Stela.app (macOS) -> stela.efi (Linux) -> stela for
 # Linux, Windows and macOS -> release.
 #
-# Runs only for a pushed `v*` tag, and publishes that tag's release.
+# Runs for a pushed `v*` tag, and publishes that tag's release. A push to
+# this fork's AMD branch (`mod/amd-gpu`) runs every build job too but
+# publishes nothing: its files stay on the run as artifacts, so the AMD
+# port's build is proven before any AMD test build is tagged.
 name: release
 
 on:
   push:
     tags: ["v*"]
+    branches: ["mod/amd-gpu"]
 
 permissions:
   contents: read
@@ -47,7 +51,8 @@ jobs:
             echo "::error::Cargo.toml has no [workspace.package] version"
             exit 1
           fi
-          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+          # A branch push (the AMD branch's build check) has no tag to match.
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $version (expected v$version)"
             exit 1
           fi
@@ -307,10 +312,10 @@ jobs:
       - name: Build stela
         run: |
           export STELA_EFI="$PWD/efi/stela.efi"
-          # As the release image, without the AMD port: no AMD firmware on
-          # the sticks it makes.
+          # As the release image, with the AMD port (this fork's AMD test
+          # builds): the sticks it makes carry the AMD firmware amdgpu loads.
           for target in ${{ matrix.targets }}; do
-            cargo build --release --locked -p stela-cli --no-default-features --target "$target"
+            cargo build --release --locked -p stela-cli --target "$target"
           done
           mkdir -p "$ARCHIVE"
           case "$RUNNER_OS" in
@@ -359,6 +364,8 @@ jobs:
 
   release:
     needs: [version, cli]
+    # Only a tag publishes; the AMD branch's build check stops at artifacts.
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
