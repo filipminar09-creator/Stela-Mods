@@ -1,7 +1,7 @@
 //! What the boot screen says when no GPU started: which NVIDIA GPU was
 //! refused and why, in words a user can act on from another computer.
 use alloc::{format, string::String, vec::Vec};
-use stela_drivers::gpu::{Adapter, Vendor};
+use stela_drivers::gpu::{Adapter, Vendor, stack::GpuStack};
 use stela_loader::host_firmware::recipes::nvidia_chip;
 
 /// The NVIDIA generations Stela's GPU driver runs (Turing, Ampere, Ada and
@@ -337,13 +337,32 @@ pub fn none(adapters: &[Adapter]) -> String {
 }
 
 /// The screen line that stops Install macOS before it erases anything, when
-/// no display adapter among `adapters` is an NVIDIA GPU that Stela's GPU
-/// driver runs; `None` when one is. An erase install restores recoveryOS and
-/// installs macOS from it, and both run without a GPU (recoveryOS composites
-/// in software), so without this check the whole install finishes and only
-/// the installed macOS's first start stops: "macOS cannot run without a GPU".
+/// no display adapter among `adapters` is a GPU that Stela's GPU driver runs;
+/// `None` when one is. An erase install restores recoveryOS and installs
+/// macOS from it, and both run without a GPU (recoveryOS composites in
+/// software), so without this check the whole install finishes and only the
+/// installed macOS's first start stops: "macOS cannot run without a GPU".
 /// A supported chip can still fail to start; that start names why.
+///
+/// A GPU of another maker counts when this image holds its vendor's stack,
+/// that stack admits it and its GPU draws (`GpuStack::select` and `draws`,
+/// the test behind the boot log's `HOST GPU: ... which this image drives
+/// with` line): an AMD GPU in an image built with amdgpu and RADV.
 pub fn install_stop(adapters: &[Adapter]) -> Option<String> {
+    install_stop_unless(adapters, |found| {
+        GpuStack::select(found).is_ok_and(|stack| stack.draws())
+    })
+}
+
+/// [`install_stop`], with `draws` saying whether this image's stack for a
+/// GPU of another maker than NVIDIA admits it and draws on it.
+fn install_stop_unless(adapters: &[Adapter], draws: impl Fn(&Adapter) -> bool) -> Option<String> {
+    if adapters
+        .iter()
+        .any(|found| found.vendor != Vendor::Nvidia && draws(found))
+    {
+        return None;
+    }
     let nvidia: Vec<&Adapter> = adapters
         .iter()
         .filter(|found| found.vendor == Vendor::Nvidia)
@@ -417,6 +436,42 @@ mod tests {
             assert_eq!(install_stop(&[supported]), None, "device {device:04x}");
             assert_eq!(install_stop(&[intel, pascal, supported]), None);
         }
+    }
+
+    #[test]
+    fn install_runs_on_a_gpu_of_another_maker_that_this_image_draws_on() {
+        use stela_drivers::bus::pci::Address;
+        let at = |bus, vendor, device| Adapter {
+            address: Address {
+                segment: 0,
+                bus,
+                device: 0,
+                function: 0,
+            },
+            vendor,
+            device,
+            class: [3, 0, 0],
+        };
+        // An RX 9060 XT (Navi 44), the GPU of issue #7, alone and beside a
+        // Pascal GPU, in an image whose amdgpu stack admits it and has RADV.
+        let amd = at(3, Vendor::Amd, 0x7590);
+        let pascal = at(1, Vendor::Nvidia, 0x1c03);
+        let amd_draws = |found: &Adapter| found.vendor == Vendor::Amd;
+        assert_eq!(install_stop_unless(&[amd], amd_draws), None);
+        assert_eq!(install_stop_unless(&[pascal, amd], amd_draws), None);
+        // An image without that stack, or one where it only shows frames,
+        // still stops before erasing anything and names the AMD adapter.
+        let stop = install_stop_unless(&[amd], |_| false).unwrap();
+        assert!(
+            stop.ends_with(&none(&[amd])),
+            "{stop}"
+        );
+        assert!(stop.contains("AMD display adapter at 0000:03:00.0 (device 7590)"));
+        // The predicate never makes an NVIDIA GPU count: those go by chip.
+        assert!(install_stop_unless(&[pascal], |_| true).is_some());
+        // This crate's tests link no Vulkan driver, so no stack draws here
+        // and the real check keeps stopping an AMD-only PC.
+        assert!(install_stop(&[amd]).is_some());
     }
 
     #[test]
