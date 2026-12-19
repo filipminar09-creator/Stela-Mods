@@ -216,7 +216,14 @@ pub(super) const RADV: Driver = Driver {
         "metro_exodus_GetSemaphoreCounterValue",
         "radv_metro_exodus_GetSemaphoreCounterValue",
     )],
-    options: &["-Damd-use-llvm=false"],
+    // `radv-build-id`: RADV keys its cache UUID with
+    // `disk_cache_get_function_identifier`, which Mesa defines only under
+    // HAVE_DLADDR (a host define the image drops, `HOST_DEFINES`); without it
+    // the identifier is `return false` and RADV fails every GPU's
+    // enumeration with "cannot generate UUID" (issue #7, RX 9060 XT). The
+    // override is the note `compat/mesa/build_id.c` gives NVK: "Stela
+    // statically" and four zero bytes.
+    options: &["-Damd-use-llvm=false", RADV_BUILD_ID],
     host_tools: true,
     // This fork's AMD test builds ship amdgpu in releases (`linked_features`
     // in `boot.rs`), so a release without RADV would leave every AMD GPU
@@ -226,6 +233,8 @@ pub(super) const RADV: Driver = Driver {
     stand_ins: &["radv_nir_options", "radv_submit"],
     libraries: &[&LIBDRM_AMDGPU],
 };
+/// RADV's cache key, in place of the build ID it cannot find in the image.
+const RADV_BUILD_ID: &str = "-Dradv-build-id=5374656c6120737461746963616c6c7900000000";
 /// Every driver the image may link, the first keeping Mesa's entry name.
 pub(super) const DRIVERS: [&Driver; 3] = [&NVK, &ANV, &RADV];
 /// Where the build lists the drivers it linked, beside the archives, for the
@@ -1474,6 +1483,19 @@ mod tests {
         assert!(arguments.contains(&"-Dvulkan-drivers=nouveau,intel,amd".to_owned()));
         assert!(arguments.contains(&"-Dintel-rt=disabled".to_owned()));
         assert!(arguments.contains(&"-Damd-use-llvm=false".to_owned()));
+        // RADV's UUID needs a build ID the image cannot look up (issue #7),
+        // and it is the bytes `compat/mesa/build_id.c` gives NVK.
+        let build_id = RADV_BUILD_ID.strip_prefix("-Dradv-build-id=").unwrap();
+        assert!(arguments.contains(&RADV_BUILD_ID.to_owned()));
+        assert_eq!(build_id.len(), 40, "BUILD_ID_EXPECTED_HASH_LENGTH bytes");
+        assert!(
+            build_id.starts_with(
+                &b"Stela statically"
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            )
+        );
         let radv = with
             .owner("src/amd/vulkan/libvulkan_radeon.so.p/radv_instance.c.o")
             .unwrap();
