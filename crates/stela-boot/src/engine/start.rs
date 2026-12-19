@@ -889,15 +889,17 @@ fn describe_host(
 }
 
 /// A part of "Setting up the Mac's hardware" begins: named on the log and,
-/// in an image with amdgpu, whose parts may wait on a GPU it is still
-/// bringing up, stored on the USB first. The step stores the log only at its
-/// end, so a part that never returns showed no line of its own: this one
-/// names it. Other images keep the step's single store, whose wait each
-/// part's store would add to every boot.
+/// where a bound GPU's driver may hang the parts that wait on it
+/// ([`gpu::bound_gpu_may_hang`]), stored on the USB first. The step stores
+/// the log only at its end, so a part that never returns showed no line of
+/// its own: this one names it. Other boots keep the step's single store,
+/// whose wait each part's store would add.
 fn hardware_step(name: &str) {
     output::arguments(format_args!("HARDWARE {name}\n"));
-    #[cfg(feature = "amdgpu")]
-    output::flush_log();
+    #[cfg(feature = "nvk")]
+    if gpu::bound_gpu_may_hang() {
+        output::flush_log();
+    }
 }
 
 fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
@@ -1539,7 +1541,7 @@ fn open_gpus(
     // bounded firmware call.
     #[cfg(feature = "nvk")]
     if let Some(acpi) = acpi {
-        let adapters = adapters.clone();
+        let (adapters, companions) = (adapters.clone(), companions.clone());
         acpi.firmware(
             "GPU ACPI data",
             "GSP-RM gets none of it",
@@ -1547,8 +1549,6 @@ fn open_gpus(
             move |session| gpu::acpi_backlight::load(session, &adapters, &companions),
         );
     }
-    #[cfg(not(feature = "nvk"))]
-    let _ = companions;
     let claiming = host::rdtsc();
     let claimed = work.call_owned(60_000_000, move || {
         // The firmware's memory is read through the ACPI owner: a GPU's
@@ -1625,6 +1625,7 @@ fn open_gpus(
         #[cfg(feature = "nvk")]
         heap_bytes,
     };
+    gpu::amd_acpi_methods(acpi, &claimed, found.clone(), companions);
     // Store the claim's lines before Linux starts, so the USB keeps them
     // even when the start never returns.
     output::flush_log();
@@ -2951,6 +2952,8 @@ fn start_platform(
     // SAFETY: before any GPU claim, with the loader root that maps the
     // ACPI tables, as the remapping units' were read above.
     unsafe { super::gpu::keep_video_bios_table(handoff.rsdp, handoff.root) };
+    // SAFETY: as above; the loader root maps the pages the boot kept.
+    unsafe { super::gpu::keep_pci_map(handoff.pci_map, handoff.root) };
     // The IOAPICs are the operating system's after ExitBootServices, as
     // every OS takes them: firmware and SMM program no routes at runtime.
     if let Some(pci) = &contained_pci {

@@ -2412,7 +2412,10 @@ pub unsafe fn open(
             root,
         ),
         audio: host_audio,
-        gpus: core::mem::take(&mut devices.gpus),
+        gpus: {
+            super::gpu::keep_atrm(devices.atrm.take());
+            core::mem::take(&mut devices.gpus)
+        },
         gpu_companions: core::mem::take(&mut devices.gpu_companions),
         isa_bridges: core::mem::take(&mut devices.isa_bridges),
         usb,

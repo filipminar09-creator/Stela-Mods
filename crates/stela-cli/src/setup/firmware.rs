@@ -1039,7 +1039,7 @@ mod tests {
         assert!(parsed.missing().is_empty());
         // A stick for an image with the AMD port also holds its firmware.
         let (objects, summary) = if cfg!(feature = "amdgpu-port") {
-            (121, "for every supported device (184.9 MiB)")
+            (567, "for every supported device (254.1 MiB)")
         } else {
             (88, "for every supported device (177.0 MiB)")
         };
@@ -1068,7 +1068,7 @@ mod tests {
         );
         assert!(!left.contains(&"regulatory.db"));
         // Files the volume already holds count as room.
-        let (_, left) = bundle_plan(Some(MARGIN), 260 * MIB);
+        let (_, left) = bundle_plan(Some(MARGIN), 280 * MIB);
         assert!(left.is_empty());
     }
 
@@ -1330,7 +1330,7 @@ mod tests {
         assert_eq!(
             status,
             if cfg!(feature = "amdgpu-port") {
-                "the firmware on the stick is incomplete: 3 of 121 files are there"
+                "the firmware on the stick is incomplete: 3 of 567 files are there"
             } else {
                 "the firmware on the stick is incomplete: 3 of 88 files are there"
             }
@@ -1356,7 +1356,7 @@ mod tests {
         .unwrap();
         let status = bundle_status(dir.path()).unwrap_err();
         let lacks = if cfg!(feature = "amdgpu-port") {
-            "lacks 120 of 121 files"
+            "lacks 566 of 567 files"
         } else {
             "lacks 87 of 88 files"
         };

@@ -23,7 +23,13 @@ pub struct Kernel {
     pub admits: fn(&Adapter) -> Result<(), &'static str>,
     /// The BAR of the device's register window, whose first page the boot
     /// reads before the function's reset.
-    pub registers: usize,
+    pub registers: fn(&Adapter) -> usize,
+    /// Whether the driver's probe takes the GPU from the firmware itself,
+    /// resetting it with the family's own reset where a previous driver left
+    /// it running (amdgpu's `amdgpu_device_need_reset_on_init`), so that a
+    /// function without a function-local reset is handed over with bus
+    /// mastering off and no reset of the boot's, as Linux binds it.
+    pub resets_itself: bool,
     /// The address bits of the DMA mask the driver sets on this device; a
     /// mapping past it is refused, not truncated.
     pub dma_bits: fn(&Adapter) -> u8,
@@ -65,6 +71,49 @@ pub enum ResetState {
     Reset,
     /// The driver is resetting the GPU now.
     Resetting,
+}
+
+impl ResetState {
+    /// Why a lost device's reopen is refused, `None` where it may run: the
+    /// driver still resets the GPU after [`ResetWait`] waited for it. The
+    /// open of a new device, its first work and every close would wait for
+    /// the reset's end, in the turn every client waits on.
+    pub fn refuses_reopen(self) -> Option<&'static str> {
+        (self == Self::Resetting).then_some(RESET_DID_NOT_END)
+    }
+}
+
+/// The seconds a lost device's reopen waits for its kernel driver's reset
+/// of the GPU to end: the driver's own job timeout (10 s for amdgpu's
+/// graphics queues) and a full reset of the GPU with its firmware reloaded
+/// fit well within it.
+pub const RESET_WAIT_SECONDS: u64 = 30;
+
+const RESET_DID_NOT_END: &str = "its kernel driver's reset of the GPU did not end within 30 s";
+
+/// How long a lost device's reopen has waited for the driver's reset of
+/// the GPU. While the reset runs, a reopen waits: no new device is opened,
+/// the lost one stays, and the connection that asked says why. That is no
+/// failed reopen. Once the reset ran [`RESET_WAIT_SECONDS`], the reopen
+/// runs and is refused ([`ResetState::refuses_reopen`]), as any reopen that
+/// fails.
+#[derive(Debug, Default)]
+pub struct ResetWait {
+    since: Option<u64>,
+}
+
+impl ResetWait {
+    /// Why the reopen waits now, `None` where it runs: `state` is what the
+    /// watch answers at `now`, in ticks of `hz` a second.
+    pub fn wait(&mut self, state: Option<ResetState>, now: u64, hz: u64) -> Option<&'static str> {
+        if state != Some(ResetState::Resetting) {
+            self.since = None;
+            return None;
+        }
+        let since = *self.since.get_or_insert(now);
+        (now.saturating_sub(since) < hz.saturating_mul(RESET_WAIT_SECONDS))
+            .then_some("its kernel driver is still resetting the GPU")
+    }
 }
 
 /// One vendor's stack.
@@ -117,7 +166,8 @@ pub static NVIDIA: GpuStack = GpuStack {
         // nouveau's table holds every NVIDIA display function; what it does
         // with a chip it does not know is its probe's answer.
         admits: |_| Ok(()),
-        registers: 0,
+        registers: |_| 0,
+        resets_itself: false,
         // The Turing-and-later MMUs' `dma_bits` (`nvkm/subdev/mmu/tu102.c`
         // 47, `gh100.c` 52), which `nvkm_device_pci_new` sets as the mask.
         dma_bits: |_| 47,
@@ -135,25 +185,28 @@ pub static NVIDIA: GpuStack = GpuStack {
     vulkan: Some(crate::metal::nvidia::DRIVER),
 };
 
-/// amdgpu with its display core, and RADV's admission. RADV is its Vulkan
-/// driver in an image built with `radv` ([`AMD_VULKAN`]); in any other its
-/// GPU shows the frames another GPU draws, on the displays wired to it.
+/// amdgpu with its display core, RADV's admission and RADV, with ACO, as
+/// its Vulkan driver when the image holds it ([`AMD_VULKAN`]). Whether its
+/// GPU serves the Metal device is [`metal_devices`]' choice; otherwise, or
+/// in an image built without RADV's tools, it shows the frames another GPU
+/// draws on the displays wired to it.
 #[cfg(feature = "amdgpu-port")]
 pub static AMD: GpuStack = GpuStack {
     vendor: Vendor::Amd,
     kernel: Kernel {
         driver: "amdgpu",
         admits: crate::amdgpu::admits,
-        // `rmmio_base` of every family from Bonaire on (`amdgpu_device.c`);
-        // BAR 0 is the memory aperture. The older families are refused.
-        registers: 5,
+        // `rmmio_base` (`amdgpu_device.c`): BAR 5 for every family Stela
+        // drives; BAR 0 is the memory aperture.
+        registers: crate::amdgpu::registers,
+        resets_itself: true,
         // The mask the device's memory controller block sets
         // (`gmc_v*_0.c`), or the narrowest of those IP discovery chooses.
         dma_bits: crate::amdgpu::dma_bits,
         // Its table flags only the older APUs it names by ID; IP discovery
         // flags the rest during the probe, after the claim, so the bound
-        // device's answer decides.
-        integrated: |_| false,
+        // device's answer decides for them.
+        integrated: crate::amdgpu::integrated,
         probed_integrated: Some(crate::amdgpu::query::integrated),
         chip: crate::amdgpu::query::family,
         memory_bytes: crate::amdgpu::query::memory_bytes,
@@ -170,15 +223,20 @@ pub static AMD: GpuStack = GpuStack {
     vulkan: AMD_VULKAN,
 };
 
-/// RADV, in an image built with `radv`, whose build links it.
-#[cfg(all(feature = "amdgpu-port", feature = "radv", not(test), stela_vulkan_amd))]
-const AMD_VULKAN: Option<crate::metal::native::Driver> = Some(crate::metal::amd::DRIVER);
-/// No Vulkan driver: an image built without `radv`.
+/// RADV, in an image whose Mesa build holds it.
 #[cfg(all(
     feature = "amdgpu-port",
     feature = "metal-linked",
     not(test),
-    not(all(feature = "radv", stela_vulkan_amd))
+    stela_vulkan_amd
+))]
+const AMD_VULKAN: Option<crate::metal::native::Driver> = Some(crate::metal::amd::DRIVER);
+/// No Vulkan driver: an image built where RADV's tools were missing.
+#[cfg(all(
+    feature = "amdgpu-port",
+    feature = "metal-linked",
+    not(test),
+    not(stela_vulkan_amd)
 ))]
 const AMD_VULKAN: Option<crate::metal::native::Driver> = None;
 
@@ -193,7 +251,8 @@ pub static INTEL: GpuStack = GpuStack {
         driver: "xe",
         admits: crate::xe::admits,
         // GTTMMADR (`regs/xe_bars.h`): the registers, then the GTT.
-        registers: 0,
+        registers: |_| 0,
+        resets_itself: false,
         // The platform's `dma_mask_size` (`xe_pci.c`), which
         // `xe_set_dma_info` sets as the mask.
         dma_bits: crate::xe::dma_bits,
@@ -607,6 +666,18 @@ mod tests {
         integrated.device = 0x13c0;
         assert_eq!(AMD.kernel.table_integrated(&integrated), None);
         assert!(claim_rank(true, None) > claim_rank(true, Some(false)));
+        // An APU the table names by ID and flags, Renoir, is integrated
+        // before its probe; its registers are in BAR 5.
+        integrated.device = 0x1636;
+        assert_eq!(AMD.kernel.table_integrated(&integrated), Some(true));
+        assert_eq!((AMD.kernel.registers)(&integrated), 5);
+        // amdgpu resets its GPUs at its probe; nouveau and xe do not.
+        assert!(AMD.kernel.resets_itself);
+        assert!(
+            STACKS
+                .iter()
+                .all(|stack| stack.kernel.resets_itself == (stack.vendor == Vendor::Amd))
+        );
     }
 
     #[test]
@@ -710,6 +781,28 @@ mod tests {
         flags.set(1 | 1 << 5);
         assert_eq!((reset.state)(&mut answer, 7), Some(ResetState::Resetting));
         assert_eq!(asked[..2], [(0xc010_6442, 1, 0), (0xc010_6442, 4, 7)]);
+        // A lost device's reopen waits while the reset runs, at most
+        // RESET_WAIT_SECONDS, and runs once it ended.
+        let mut wait = ResetWait::default();
+        let resetting = Some(ResetState::Resetting);
+        assert!(wait.wait(resetting, 100, 10).is_some());
+        assert!(wait.wait(resetting, 100 + 299, 10).is_some());
+        assert_eq!(wait.wait(resetting, 100 + 300, 10), None);
+        // A reopen past the wait is refused while the reset still runs.
+        assert_eq!(
+            ResetState::Resetting.refuses_reopen(),
+            Some(RESET_DID_NOT_END)
+        );
+        assert!(RESET_DID_NOT_END.contains(&alloc::format!("{RESET_WAIT_SECONDS} s")));
+        for ended in [ResetState::Running, ResetState::Reset] {
+            assert_eq!(wait.wait(Some(ended), 1000, 10), None);
+            assert_eq!(ended.refuses_reopen(), None);
+        }
+        // A later reset waits from its own start; a watch that answers
+        // nothing holds nothing back; without a clock no wait is made.
+        assert!(wait.wait(resetting, 5000, 10).is_some());
+        assert_eq!(wait.wait(None, 5001, 10), None);
+        assert_eq!(ResetWait::default().wait(resetting, 7, 0), None);
         let mut refuse = |_: u32, _: *mut c_void| -22;
         assert_eq!((reset.watch)(&mut refuse), None);
         assert_eq!((reset.state)(&mut refuse, 7), None);

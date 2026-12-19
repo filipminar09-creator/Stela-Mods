@@ -36,9 +36,6 @@ metal = ["dep:stela-contracts"]
 metal-vulkan = ["metal", "dep:ash"]
 # The image links the Metal compiler's C (`crates/stela-mesa`).
 metal-linked = ["metal-vulkan"]
-# AMD's stack draws on RADV, which the image must link (`stela_vulkan_amd`);
-# without it amdgpu shows frames another GPU drew.
-radv = ["amdgpu-port", "metal-linked"]
 # Test builds only: holds the Metal device to `STELA_VRAM_CAP_MIB` MiB of
 # device memory when the build sets it, so a GPU with much memory takes the
 # paths of one with little.
@@ -60,6 +57,8 @@ stela-driver-base = { path = "../stela-driver-base", features = ["test-support"]
 sha2 = { version = "0.10", default-features = false }
 
 [build-dependencies]
+# Which AMD graphics generations serve the Metal device, for amdgpu's table.
+stela-driver-core = { path = "../stela-driver-core" }
 # GPU composite imports are checked against their actual archive members.
 object = { version = "0.37", default-features = false, features = ["read"] }
 cc = { version = "1", optional = true }

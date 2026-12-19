@@ -3,26 +3,34 @@
 //! of devices it leaves to radeon and its family rules as the build read
 //! them (`build/amdgpu.rs`).
 use crate::{Adapter, stack::Control};
+use stela_driver_core::amd_metal;
 
 include!(concat!(env!("OUT_DIR"), "/amdgpu_devices.rs"));
 
-/// What amdgpu's probe answers for one device of its table.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Support {
-    /// The probe goes on to the device's IP blocks.
-    Probed,
-    /// `amdgpu_support_enabled` refuses the family: this build's Kconfig
-    /// leaves its support out.
-    NotBuilt(&'static str),
+/// The table's entry for `device`, if it names the device by ID: its DMA
+/// mask's bits and its `AMD_IS_APU` flag.
+fn entry(device: u16) -> Option<(u8, bool)> {
+    DEVICES
+        .binary_search_by_key(&device, |(id, ..)| *id)
+        .ok()
+        .map(|index| {
+            let (.., bits, apu) = DEVICES[index];
+            (bits, apu)
+        })
 }
 
-/// The table's entry for `device`, if it names the device by ID.
-fn listed(device: u16) -> Option<(u8, Support)> {
+/// The family (`CHIP_*` without the prefix) and graphics generation of
+/// `device`, if the table names it by ID.
+pub fn generation(device: u16) -> Option<(&'static str, u8)> {
     DEVICES
         .binary_search_by_key(&device, |(id, ..)| *id)
         .ok()
         .map(|index| (DEVICES[index].1, DEVICES[index].2))
 }
+
+/// Every device IP discovery identifies is of a generation that serves the
+/// Metal device, so one the table matches by class is claimed.
+const _: () = assert!(DISCOVERY_GENERATION >= amd_metal::FIRST_GENERATION);
 
 /// Whether the table's class entries hold the adapter: any AMD function of
 /// one of these classes, which the driver then identifies by IP discovery.
@@ -31,20 +39,28 @@ fn discovered(adapter: &Adapter) -> bool {
     CLASSES.contains(&class)
 }
 
-/// Whether amdgpu's probe takes the adapter: its table holds it, by ID or by
-/// class, the driver does not leave it to radeon, and this build holds its
-/// family's support.
+/// Whether Stela drives the adapter with amdgpu: its table holds it, by ID
+/// or by class, the driver does not leave it to radeon, and RADV's device on
+/// its family can serve the Metal device ([`amd_metal::serves`]); the build
+/// holds the support of every family that does. A GPU that cannot serve the
+/// Metal device is left out whole: Stela does not drive it for its displays
+/// alone.
 pub fn admits(adapter: &Adapter) -> Result<(), &'static str> {
     if LEFT_TO_RADEON.binary_search(&adapter.device).is_ok() {
         return Err(
             "amdgpu leaves this GPU to an older driver (radeon, r128 or mach64), which is not ported to Stela",
         );
     }
-    match listed(adapter.device) {
-        Some((_, Support::Probed)) => Ok(()),
-        Some((_, Support::NotBuilt(reason))) => Err(reason),
-        None if discovered(adapter) => Ok(()),
-        None => Err("amdgpu's PCI ID table does not hold this device"),
+    if let Some((family, generation)) = generation(adapter.device)
+        && !amd_metal::serves(family, generation)
+    {
+        return Err(amd_metal::LEFT_OUT);
+    }
+    // The build holds amdgpu's support of every family that serves.
+    if entry(adapter.device).is_some() || discovered(adapter) {
+        Ok(())
+    } else {
+        Err("amdgpu's PCI ID table does not hold this device")
     }
 }
 
@@ -53,7 +69,21 @@ pub fn admits(adapter: &Adapter) -> Result<(), &'static str> {
 /// by class sets its mask after IP discovery, and gets the narrowest mask of
 /// the memory controllers discovery can choose.
 pub fn dma_bits(adapter: &Adapter) -> u8 {
-    listed(adapter.device).map_or(DISCOVERY_BITS, |(bits, _)| bits)
+    entry(adapter.device).map_or(DISCOVERY_BITS, |(bits, _)| bits)
+}
+
+/// The BAR of the adapter's register window, as `amdgpu_device_init` maps
+/// it: BAR 5 for every family Stela drives (from Bonaire on, and every
+/// device IP discovery identifies).
+pub fn registers(_: &Adapter) -> usize {
+    usize::from(REGISTERS)
+}
+
+/// Whether amdgpu's table flags the adapter `AMD_IS_APU`. It flags only
+/// the older APUs it names by ID; the probe flags the rest from IP
+/// discovery ([`query::integrated`]).
+pub fn integrated(adapter: &Adapter) -> bool {
+    entry(adapter.device).is_some_and(|(_, apu)| apu)
 }
 
 /// The name amdgpu's interface gives the family `family`
@@ -207,13 +237,33 @@ mod tests {
         assert!(LEFT_TO_RADEON.windows(2).all(|pair| pair[0] < pair[1]));
         // Polaris 10 (GMC 8): 40 bits. Vega 10, Navi 10 and Sienna Cichlid
         // (GMC 9, 10 and 11 or later): the narrowest mask of those.
-        assert_eq!(listed(0x67df), Some((40, Support::Probed)));
+        assert_eq!(entry(0x67df), Some((40, false)));
         for device in [0x6860, 0x731f, 0x73bf] {
-            assert_eq!(listed(device), Some((DISCOVERY_BITS, Support::Probed)));
+            assert_eq!(entry(device), Some((DISCOVERY_BITS, false)));
         }
         assert_eq!(DISCOVERY_BITS, 44);
         // VGA, other display and processing accelerator.
         assert_eq!(CLASSES, [0x03_0000, 0x03_8000, 0x12_0000]);
+    }
+
+    #[test]
+    fn registers_and_apus_are_the_tables() {
+        // Polaris 10, Navi 21 and a device found by class: BAR 5, as for
+        // every family from Bonaire on. Only Southern Islands, which Stela
+        // leaves out, had its registers in BAR 2; the build fails if a
+        // family it drives has them elsewhere.
+        for device in [0x67df, 0x73bf, 0x0001] {
+            assert_eq!(registers(&adapter(device, [3, 0, 0])), 5, "{device:04x}");
+        }
+        // Kaveri, Carrizo, Raven and Renoir are flagged APUs by ID; a
+        // discrete Polaris is not, and a device found by class is decided
+        // by the probe.
+        for device in [0x1304, 0x9870, 0x15dd, 0x1636] {
+            assert!(integrated(&adapter(device, [3, 0, 0])), "{device:04x}");
+        }
+        for device in [0x67df, 0x13c0, 0x164e] {
+            assert!(!integrated(&adapter(device, [3, 0, 0])), "{device:04x}");
+        }
     }
 
     #[test]
@@ -232,7 +282,7 @@ mod tests {
         // A GPU the table does not name is found by its class and gets the
         // mask every memory controller of discovery allows.
         let unnamed = adapter(0x0001, [3, 0, 0]);
-        assert_eq!(listed(unnamed.device), None);
+        assert_eq!(entry(unnamed.device), None);
         assert_eq!(admits(&unnamed), Ok(()));
         assert_eq!(dma_bits(&unnamed), 44);
         // An unnamed function of another class is not amdgpu's.
@@ -244,13 +294,67 @@ mod tests {
         // A device of the list amdgpu leaves to radeon, VGA class or not.
         let radeon = adapter(LEFT_TO_RADEON[0], [3, 0, 0]);
         assert!(admits(&radeon).unwrap_err().contains("radeon"));
-        // Families whose support the profile leaves out are refused with the
-        // driver's own message: Tahiti (SI) and Bonaire (CIK).
-        for (device, generation) in [(0x6798, "SI"), (0x6649, "CIK")] {
-            let refusal = admits(&adapter(device, [3, 0, 0])).unwrap_err();
+    }
+
+    #[test]
+    fn a_gpu_whose_radv_device_cannot_serve_metal_is_left_out() {
+        // Southern and Sea Islands, GFX6 and GFX7: Tahiti, Hainan (no
+        // display), Bonaire and Kaveri. RADV has no half-float arithmetic
+        // there. Arcturus and Aldebaran are compute accelerators RADV opens
+        // no device on.
+        for (device, family, generation) in [
+            (0x6798, "TAHITI", 6),
+            (0x6660, "HAINAN", 6),
+            (0x6649, "BONAIRE", 7),
+            (0x1304, "KAVERI", 7),
+            (0x738c, "ARCTURUS", 9),
+            (0x7408, "ALDEBARAN", 9),
+        ] {
+            assert_eq!(super::generation(device), Some((family, generation)));
+            let gpu = adapter(device, [3, 0, 0]);
+            assert_eq!(admits(&gpu), Err(amd_metal::LEFT_OUT), "{device:04x}");
+        }
+        // Topaz, Polaris 10, Vega 10, Navi 10 and Navi 21 serve it.
+        for (device, generation) in [
+            (0x6900, 8),
+            (0x67df, 8),
+            (0x6860, 9),
+            (0x731f, 9),
+            (0x73bf, 9),
+        ] {
             assert_eq!(
-                refusal,
-                alloc::format!("amdgpu built without {generation} support")
+                super::generation(device).map(|(_, generation)| generation),
+                Some(generation),
+                "{device:04x}"
+            );
+            assert_eq!(admits(&adapter(device, [3, 0, 0])), Ok(()), "{device:04x}");
+        }
+        // Every device of the table is admitted exactly where the rule
+        // says its family serves. The build fails unless the profile holds
+        // amdgpu's support for exactly the generations that serve.
+        for &(device, family, generation, ..) in DEVICES {
+            let serves = amd_metal::serves(family, generation);
+            assert_eq!(
+                admits(&adapter(device, [3, 0, 0])).is_ok(),
+                serves,
+                "{device:04x} {family}"
+            );
+        }
+        // A device discovery identifies is GFX9 or later.
+        assert_eq!(DISCOVERY_GENERATION, 9);
+    }
+
+    /// Each requirement the rule names is one the Metal device checks, so a
+    /// requirement the layer drops cannot keep a GPU out.
+    #[cfg(feature = "metal")]
+    #[test]
+    fn the_rules_requirements_are_the_metal_devices() {
+        use crate::metal::vulkan::{backend::requirements, physical::Features};
+        let checked = requirements(&Features::default());
+        for (name, _) in amd_metal::LATE_REQUIREMENTS {
+            assert!(
+                checked.iter().any(|requirement| requirement.name == *name),
+                "{name} is no requirement of the Metal device"
             );
         }
     }

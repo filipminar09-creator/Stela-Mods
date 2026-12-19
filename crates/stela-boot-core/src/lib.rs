@@ -10,6 +10,7 @@ pub use stela_contracts::Refusal;
 /// A refused request names the values that decided it.
 pub type Result<T, E = Refusal> = core::result::Result<T, E>;
 
+pub mod amd_discovery;
 pub mod aperture;
 #[cfg(target_arch = "x86_64")]
 pub mod apic;
@@ -95,6 +96,7 @@ pub mod paging_controls;
 pub mod panic_region;
 pub mod parking;
 pub mod passthrough;
+pub mod pci_map;
 pub mod pe;
 pub mod pm_timer;
 pub mod poll_timer;
@@ -132,6 +134,7 @@ pub mod tsc;
 pub mod uart;
 pub mod usb_legacy;
 pub mod vfct;
+pub mod video_bios;
 #[cfg(target_arch = "x86_64")]
 pub mod vtd;
 pub mod work_status;
