@@ -896,9 +896,16 @@ fn read_station<R: Registers, T: Timer>(hw: &Hardware<'_, R, T>) -> Result<Mac, 
     {
         return Ok(mac);
     }
-    station(hw.registers.read32(MAC0), hw.registers.read32(MAC4)).ok_or(BlockError::Unsupported(
-        "Realtek without a valid station MAC",
-    ))
+    let (low, high) = (hw.registers.read32(MAC0), hw.registers.read32(MAC4));
+    // All ones is a chip that does not answer, not a missing address.
+    if low == u32::MAX && high == u32::MAX {
+        return Err(BlockError::Unsupported(
+            "Realtek without a valid station MAC",
+        ));
+    }
+    // No address stored: use a fixed, locally administered one. `publish`
+    // writes it to the chip, so the receive filter accepts it.
+    Ok(station(low, high).unwrap_or(Mac([0x02, 0x53, 0x54, 0x45, 0x4c, 0x41])))
 }
 fn station(low: u32, high: u32) -> Option<Mac> {
     let a = low.to_le_bytes();
