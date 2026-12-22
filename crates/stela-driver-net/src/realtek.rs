@@ -65,7 +65,10 @@ use crate::{
     block::BlockError,
     bus::{
         dma::DmaAllocator,
-        mmio::Mmio,
+        mmio::{
+            Mmio,
+            owned::{CacheAttribute, Mapping, Protection},
+        },
         pci::{self, ConfigSpace, Function},
     },
     firmware as resources, registers as map_registers,
@@ -98,6 +101,7 @@ pub enum Error {
     Device(BlockError),
     Firmware(resources::Error),
     Script(&'static str),
+    NativeBar(String),
     UnknownMac(u32),
     UnknownExtendedMac { primary: u16, extended: u32 },
     UnsupportedRevision(Revision),
@@ -109,6 +113,7 @@ impl fmt::Display for Error {
             Self::Device(e) => e.fmt(f),
             Self::Firmware(e) => e.fmt(f),
             Self::Script(e) => write!(f, "Realtek firmware/PHY: {e}"),
+            Self::NativeBar(reason) => write!(f, "RTL8125 native register BAR: {reason}"),
             Self::UnknownMac(u32::MAX) => {
                 f.write_str("Realtek registers read all ones: the chip does not answer")
             }
@@ -208,18 +213,27 @@ impl Timer for crate::timing::Timing {
 /// A tolerated, observable limitation of otherwise completed initialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Warning {
+    NativeRegisters,
     /// MAC32/33's optional donor EEE cleanup has no C45 bus implementation.
     /// The optional cleanup is not performed; EEE advertisement is unverified.
     EeeAdvertisementDisableUnavailable,
     /// Exact MAC28/31 integrated RTL8211B reports the generic FE/GE ID.
     /// The raw register read remains available; only driver classification changes.
-    DpPhyIdentityCorrected { reported: u32, selected: u32 },
+    DpPhyIdentityCorrected {
+        reported: u32,
+        selected: u32,
+    },
     /// The chip's firmware file was not supplied, or was refused: as Linux
     /// r8169 does, the chip starts without it, on its built-in parameters.
-    FirmwareSkipped { name: &'static str, supplied: bool },
+    FirmwareSkipped {
+        name: &'static str,
+        supplied: bool,
+    },
     /// An RTL8168D PHY's readiness sentinel differed, so its firmware was
     /// skipped, as Linux `rtl8168d_apply_firmware_cond` skips it.
-    PhyNotReadyForFirmware { readiness: u16 },
+    PhyNotReadyForFirmware {
+        readiness: u16,
+    },
     /// The DMA memory had no room for Linux's receive buffers
     /// (`Ring::receive_ring`): the ring runs on packed 2 KiB buffers,
     /// without Linux's descriptor fetch mode ([`receive_config_for`]).
@@ -228,6 +242,9 @@ pub enum Warning {
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NativeRegisters => f.write_str(
+                "RTL8125 native BAR mapped after UEFI, using polled receive",
+            ),
             Self::DpPhyIdentityCorrected { reported, selected } => write!(f,
                 "RTL8168DP PHY identity erratum: reported {reported:08x}, selected {selected:08x} RTL8211B initialization"),
             Self::EeeAdvertisementDisableUnavailable => f.write_str(
@@ -251,6 +268,8 @@ impl fmt::Display for Warning {
 
 pub struct Realtek {
     device: Mmio,
+    // Keep the native lease through the last register access in Drop.
+    _native_bar: Option<Mapping>,
     clock: crate::timing::Timing,
     receive: ManuallyDrop<Ring>,
     transmit: ManuallyDrop<Ring>,
@@ -406,12 +425,14 @@ impl Realtek {
     /// configuration. Handoff ECAM/MMIO and DMA resources must be mapped
     /// uncached/device-accessible machine ranges. Firmware and other drivers
     /// must not access them, including during BAR sizing and upstream ASPM edits.
+    /// The mapper must grant this function's exact BAR in every driver context.
     pub unsafe fn new(
         function: &mut Function,
         handoff: &Handoff,
         dma: &mut dyn DmaAllocator,
         provider: &dyn resources::Provider,
         minimum: alloc::rc::Rc<dyn crate::bus::pci::power::Timer>,
+        map_native: impl FnOnce(pci::Bar) -> Result<Mapping, String>,
     ) -> Result<Self, Error> {
         let clock = crate::timing::Timing::checked(handoff.clock, minimum)?;
         if !matches(function) {
@@ -429,17 +450,42 @@ impl Realtek {
             .into_iter()
             .flatten()
             .find(|b| matches!(b, pci::Bar::Memory { .. }));
-        let device = map_registers(handoff, bar, 0, 256)?;
+        // A late PCI function can be absent from the firmware's PCI I/O
+        // handles. Use the native owner's checked mapping, never an identity
+        // cast of a PCI bus address or a fabricated handoff range.
+        let native_bar = late_bar(function.vendor, function.device, bar, &handoff.mapped)?
+            .map(map_native)
+            .transpose()
+            .map_err(Error::NativeBar)?;
+        let window = |bytes: u64| -> Result<Mmio, BlockError> {
+            let Some(mapping) = &native_bar else {
+                return map_registers(handoff, bar, 0, bytes);
+            };
+            if mapping.attribute() != Ok(CacheAttribute::Uncached)
+                || mapping.protection() != Ok(Protection::ReadWrite)
+            {
+                return Err(BlockError::Unsupported(
+                    "RTL8125 invalid native BAR permissions",
+                ));
+            }
+            let bytes = usize::try_from(bytes)
+                .map_err(|_| BlockError::Unsupported("RTL8125 register span too large"))?;
+            let base = mapping
+                .address(0, bytes)
+                .map_err(|_| BlockError::Unsupported("RTL8125 native BAR unavailable or short"))?;
+            // SAFETY: the exclusive, uncached native lease bounds this view
+            // and stays alive across start, normal operation and shutdown.
+            Ok(unsafe { Mmio::new(base.as_ptr() as u64, bytes) })
+        };
+        let device = window(256)?;
         function.enable_polled()?;
         let txconfig = device.read32(TX_CONFIG);
         // A window panics on an access past its length, so each read goes
         // through one that covers it: the extended identity word, then
         // every register the detected revision's start and runtime reach.
-        let device = widen(handoff, bar, device, identity_aperture(txconfig))?;
-        let revision = detect_revision(&device, txconfig, |bytes| {
-            map_registers(handoff, bar, 0, bytes).map(|_| ())
-        })?;
-        let device = widen(handoff, bar, device, register_aperture(revision))?;
+        let device = window(identity_aperture(txconfig))?;
+        let revision = detect_revision(&device, txconfig, |bytes| window(bytes).map(|_| ()))?;
+        let device = window(register_aperture(revision))?;
         let family = revision::pci_device(function.vendor, function.device).ok_or(
             BlockError::Unsupported("not a Realtek Ethernet ID this driver takes"),
         )?;
@@ -449,7 +495,9 @@ impl Realtek {
         }
         // rtl_alloc_irq keeps versions before 18 on INTx, which stays off.
         let signalled = match handoff.completion {
-            Some(message) if revision.version >= 18 => {
+            // The MSI-X table may be in a separate BAR also absent from
+            // the handoff. Keep enable_polled's interrupts-off state.
+            Some(message) if revision.version >= 18 && native_bar.is_none() => {
                 function.enable_message(handoff, &bars, message)?
             }
             _ => false,
@@ -470,6 +518,9 @@ impl Realtek {
         let mac = read_station(&hardware)?;
         let identity = format!("{:04x}:{:04x}", function.vendor, function.device);
         let mut warnings = Vec::new();
+        if native_bar.is_some() {
+            warnings.push(Warning::NativeRegisters);
+        }
         let script = optional_firmware(provider, &identity, revision, &mut warnings);
         warnings.extend(hardware.configure_phy(script.as_ref(), subsystem == 0xe000_1458)?);
         hardware.reset()?; // Linux resets the MAC again after PHY initialization.
@@ -485,6 +536,7 @@ impl Realtek {
         // Nothing has a descriptor address yet. Allocation faults cannot start DMA.
         let mut net = Self {
             device,
+            _native_bar: native_bar,
             clock,
             receive: ManuallyDrop::new(Ring::receive_ring(dma, revision.version >= 18)?),
             transmit: ManuallyDrop::new(Ring::new(dma, revision.version >= 18)?),
@@ -705,18 +757,75 @@ fn identity_aperture(txconfig: u32) -> u64 {
     }
 }
 
-/// `device`, or a window of `bytes` over the same BAR when it is shorter.
-/// The BAR must cover and map the wider range.
-fn widen(
-    handoff: &Handoff,
+/// Only recover a missing RTL8125 register BAR. Resource ownership, host
+/// translation, RAM exclusion and cache conflicts are checked by map_bar.
+fn late_bar(
+    vendor: u16,
+    device: u16,
     bar: Option<pci::Bar>,
-    device: Mmio,
-    bytes: u64,
-) -> Result<Mmio, BlockError> {
-    if bytes <= device.len() as u64 {
-        return Ok(device);
+    mapped: &[core::ops::Range<u64>],
+) -> Result<Option<pci::Bar>, BlockError> {
+    if (vendor, device) != (0x10ec, 0x8125) {
+        return Ok(None);
     }
-    map_registers(handoff, bar, 0, bytes)
+    let Some(bar @ pci::Bar::Memory { address, size, .. }) = bar else {
+        return Err(BlockError::Unsupported("RTL8125 missing register BAR"));
+    };
+    let span = bar
+        .memory()
+        .ok_or(BlockError::Unsupported("RTL8125 BAR overflow"))?;
+    if address == 0
+        || !size.is_power_of_two()
+        || size < NBASE_REGISTER_BYTES
+        || !address.is_multiple_of(size)
+    {
+        return Err(BlockError::Unsupported(
+            "RTL8125 unassigned or invalid register BAR",
+        ));
+    }
+    if mapped
+        .iter()
+        .any(|r| r.start <= address && r.end >= address + NBASE_REGISTER_BYTES)
+    {
+        return Ok(None);
+    }
+    if mapped.iter().any(|r| r.start < span.end && address < r.end) {
+        return Err(BlockError::Unsupported(
+            "RTL8125 incomplete register BAR mapping",
+        ));
+    }
+    Ok(Some(bar))
+}
+
+#[cfg(test)]
+#[test]
+fn rtl8125_late_bar_requires_an_assigned_unmapped_window() {
+    let bar = |address, size| {
+        Some(pci::Bar::Memory {
+            address,
+            size,
+            prefetchable: false,
+            wide: true,
+        })
+    };
+    let b = bar(0x8000, 0x8000);
+    let decide = |b, ranges: &[core::ops::Range<u64>]| late_bar(0x10ec, 0x8125, b, ranges);
+    assert_eq!(decide(b, &[]), Ok(b));
+    let full = 0x8000..0x10000;
+    assert_eq!(decide(b, core::slice::from_ref(&full)), Ok(None));
+    let partial = 0x8000..0x9000;
+    assert!(decide(b, core::slice::from_ref(&partial)).is_err());
+    assert_eq!(late_bar(0x10ec, 0x8168, b, &[]), Ok(None));
+    assert_eq!(late_bar(0x1234, 0x8125, b, &[]), Ok(None));
+    for bad in [
+        None,
+        bar(0, 0x8000),
+        bar(0x8000, 0x1000),
+        bar(1, 0x8000),
+        bar(u64::MAX, 0x8000),
+    ] {
+        assert!(decide(bad, &[]).is_err());
+    }
 }
 
 /// The registers a revision's start and runtime span.

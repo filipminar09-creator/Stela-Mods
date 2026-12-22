@@ -34,6 +34,7 @@ fn modelled_as(
     };
     Realtek {
         device,
+        _native_bar: None,
         clock: crate::timing::model(Clock {
             ticks_per_microsecond: 1,
         }),

@@ -2180,6 +2180,14 @@ pub unsafe fn probe_observed(
                         dma,
                         firmware,
                         minimum.clone(),
+                        |bar| {
+                            services
+                                .ok_or_else(|| {
+                                    alloc::string::String::from("no native PCI services")
+                                })?
+                                .map_bar(address, bar)
+                                .map_err(|error| alloc::format!("{error}"))
+                        },
                     )
                 };
                 if let Ok(device) = &attached {
