@@ -79,6 +79,7 @@ use core::{
     mem::ManuallyDrop,
     sync::atomic::{Ordering, fence},
 };
+pub mod bridge;
 mod firmware;
 mod hardware;
 mod phy;
@@ -213,6 +214,7 @@ impl Timer for crate::timing::Timing {
 /// A tolerated, observable limitation of otherwise completed initialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Warning {
+    AssignedRegisters,
     NativeRegisters,
     /// MAC32/33's optional donor EEE cleanup has no C45 bus implementation.
     /// The optional cleanup is not performed; EEE advertisement is unverified.
@@ -242,6 +244,9 @@ pub enum Warning {
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AssignedRegisters => f.write_str(
+                "RTL8125 assigned and verified PCI BARs after UEFI, using polled receive",
+            ),
             Self::NativeRegisters => f.write_str(
                 "RTL8125 native BAR mapped after UEFI, using polled receive",
             ),
@@ -269,7 +274,7 @@ impl fmt::Display for Warning {
 pub struct Realtek {
     device: Mmio,
     // Keep the native lease through the last register access in Drop.
-    _native_bar: Option<Mapping>,
+    _native_bar: Option<Vec<Mapping>>,
     clock: crate::timing::Timing,
     receive: ManuallyDrop<Ring>,
     transmit: ManuallyDrop<Ring>,
@@ -432,7 +437,8 @@ impl Realtek {
         dma: &mut dyn DmaAllocator,
         provider: &dyn resources::Provider,
         minimum: alloc::rc::Rc<dyn crate::bus::pci::power::Timer>,
-        map_native: impl FnOnce(pci::Bar) -> Result<Mapping, String>,
+        bridge_window: Option<u32>,
+        map_native: impl Fn(pci::Bar) -> Result<Mapping, String>,
     ) -> Result<Self, Error> {
         let clock = crate::timing::Timing::checked(handoff.clock, minimum)?;
         if !matches(function) {
@@ -445,7 +451,32 @@ impl Realtek {
             unsafe { pci::disable_aspm_link(function, handoff) }
         })?;
         function.power_up(clock.minimum())?;
-        let bars = function.bars()?;
+        let mut bars = function.bars()?;
+        let mut placed = None;
+        if (function.vendor, function.device) == (0x10ec, 0x8125)
+            && matches!(
+                bars.iter()
+                    .flatten()
+                    .find(|b| matches!(b, pci::Bar::Memory { .. })),
+                Some(pci::Bar::Memory { address: 0, .. })
+            )
+        {
+            let word = bridge_window.ok_or_else(|| {
+                Error::NativeBar("zero BAR, no exclusive forwarding bridge window".into())
+            })?;
+            let plan = plan_8125(word, &bars, &handoff.mapped)?;
+            let mut mappings = Vec::new();
+            for (_, bar) in &plan {
+                mappings.push(map_native(*bar).map_err(Error::NativeBar)?);
+            }
+            // The native owner has reserved all memory BARs, including MSI-X.
+            // Keep decode and DMA disabled until every write has read back.
+            program_8125(function.config(), &plan)?;
+            for (index, bar) in plan {
+                bars[index] = Some(bar);
+            }
+            placed = Some(mappings);
+        }
         let bar = bars
             .into_iter()
             .flatten()
@@ -453,12 +484,18 @@ impl Realtek {
         // A late PCI function can be absent from the firmware's PCI I/O
         // handles. Use the native owner's checked mapping, never an identity
         // cast of a PCI bus address or a fabricated handoff range.
-        let native_bar = late_bar(function.vendor, function.device, bar, &handoff.mapped)?
-            .map(map_native)
-            .transpose()
-            .map_err(Error::NativeBar)?;
+        let assigned = placed.is_some();
+        let native_bar = match placed {
+            Some(mappings) => Some(mappings),
+            None => late_bar(function.vendor, function.device, bar, &handoff.mapped)
+                .map_err(|e| Error::NativeBar(format!("{e}, register BAR {bar:x?}")))?
+                .map(map_native)
+                .transpose()
+                .map_err(Error::NativeBar)?
+                .map(|m| alloc::vec![m]),
+        };
         let window = |bytes: u64| -> Result<Mmio, BlockError> {
-            let Some(mapping) = &native_bar else {
+            let Some(mapping) = native_bar.as_ref().and_then(|bars| bars.first()) else {
                 return map_registers(handoff, bar, 0, bytes);
             };
             if mapping.attribute() != Ok(CacheAttribute::Uncached)
@@ -518,7 +555,9 @@ impl Realtek {
         let mac = read_station(&hardware)?;
         let identity = format!("{:04x}:{:04x}", function.vendor, function.device);
         let mut warnings = Vec::new();
-        if native_bar.is_some() {
+        if assigned {
+            warnings.push(Warning::AssignedRegisters);
+        } else if native_bar.is_some() {
             warnings.push(Warning::NativeRegisters);
         }
         let script = optional_firmware(provider, &identity, revision, &mut warnings);
@@ -755,6 +794,164 @@ fn identity_aperture(txconfig: u32) -> u64 {
     } else {
         256
     }
+}
+
+/// Only place untouched endpoint BARs in the port's already routed MMIO
+/// space. Each gets its own page. No CPU address is inferred from this plan.
+fn plan_8125(
+    word: u32,
+    bars: &[Option<pci::Bar>; 6],
+    mapped: &[core::ops::Range<u64>],
+) -> Result<Vec<(usize, pci::Bar)>, Error> {
+    let mut next = u64::from(word & 0xfff0) << 16;
+    let end = (u64::from((word >> 16) & 0xfff0) + 0x10) << 16;
+    let refused = || {
+        Error::NativeBar(format!(
+            "zero BAR, unusable bridge window {word:#010x} or BAR layout {bars:x?}"
+        ))
+    };
+    if next == 0 || next >= end || word & 0x000f_000f != 0 {
+        return Err(refused());
+    }
+    let mut plan = Vec::new();
+    for (index, b) in bars.iter().enumerate() {
+        let Some(pci::Bar::Memory {
+            address,
+            size,
+            prefetchable,
+            wide,
+        }) = *b
+        else {
+            continue;
+        };
+        if address != 0
+            || !size.is_power_of_two()
+            || size < 4096
+            || (plan.is_empty() && size < NBASE_REGISTER_BYTES)
+            || (wide && (index == 5 || bars[index + 1].is_some()))
+        {
+            return Err(refused());
+        }
+        let start = next.checked_next_multiple_of(size).ok_or_else(refused)?;
+        next = start
+            .checked_add(size)
+            .filter(|n| *n <= end)
+            .ok_or_else(refused)?;
+        if mapped.iter().any(|r| r.start < next && start < r.end) {
+            return Err(refused());
+        }
+        plan.push((
+            index,
+            pci::Bar::Memory {
+                address: start,
+                size,
+                prefetchable,
+                wide,
+            },
+        ));
+    }
+    if plan.is_empty() {
+        return Err(refused());
+    }
+    Ok(plan)
+}
+
+fn program_8125(c: &mut impl ConfigSpace, plan: &[(usize, pci::Bar)]) -> Result<(), Error> {
+    use pci::regs;
+    let refused = || Error::NativeBar("BAR readback or stopped endpoint check failed".into());
+    if c.read32(0)? != 0x8125_10ec
+        || c.read8(regs::HEADER_TYPE)? != 0
+        || c.read16(regs::COMMAND)?
+            & (regs::COMMAND_IO | regs::COMMAND_MEMORY | regs::COMMAND_MASTER)
+            != 0
+        || c.read32(0x30)? & 1 != 0
+    {
+        return Err(refused());
+    }
+    let mut writes = Vec::new();
+    for &(index, bar) in plan {
+        let pci::Bar::Memory {
+            address,
+            wide,
+            prefetchable,
+            ..
+        } = bar
+        else {
+            return Err(refused());
+        };
+        let offset = regs::BASE_ADDRESS_0 + index as u16 * 4;
+        let flags = (u32::from(wide) << 2) | (u32::from(prefetchable) << 3);
+        if c.read32(offset)? != flags || (wide && c.read32(offset + 4)? != 0) {
+            return Err(refused());
+        }
+        writes.push((offset, flags, address as u32 | flags));
+    }
+    for (n, &(offset, _, value)) in writes.iter().enumerate() {
+        // Every planned address is below 4 GiB. Upper halves stay zero.
+        let result = c.write32(offset, value).and_then(|()| c.read32(offset));
+        if result != Ok(value) {
+            for &(reg, old, _) in writes[..=n].iter().rev() {
+                c.write32(reg, old)?;
+                if c.read32(reg)? != old {
+                    return Err(refused());
+                }
+            }
+            return Err(refused());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rtl8125_place_both_bars_only_within_free_bridge_window() {
+    let mut bars = [None; 6];
+    let mem = |size| {
+        Some(pci::Bar::Memory {
+            address: 0,
+            size,
+            wide: true,
+            prefetchable: false,
+        })
+    };
+    bars[2] = mem(0x10000);
+    bars[4] = mem(0x4000);
+    let word = 0x9000_9000;
+    let p = plan_8125(word, &bars, &[]).unwrap();
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0].1.memory(), Some(0x90000000..0x90010000));
+    assert_eq!(p[1].1.memory(), Some(0x90010000..0x90014000));
+    let mut ecam = alloc::vec![0u32; (1 << 20) / 4];
+    ecam[0] = 0x8125_10ec;
+    ecam[1] = 2;
+    ecam[6] = 4;
+    ecam[8] = 4;
+    let window = pci::EcamWindow {
+        base: ecam.as_mut_ptr() as u64,
+        segment: 0,
+        start_bus: 0,
+        end_bus: 0,
+    };
+    // SAFETY: this test owns a full aligned synthetic ECAM bus.
+    let mut c = unsafe { window.config(0, 0, 0) };
+    assert!(program_8125(&mut c, &p).is_err());
+    assert_eq!(c.read32(0x18).unwrap(), 4);
+    c.write16(4, 0).unwrap();
+    c.write32(0x20, 0x10004).unwrap();
+    assert!(program_8125(&mut c, &p).is_err());
+    assert_eq!(c.read32(0x18).unwrap(), 4);
+    c.write32(0x20, 4).unwrap();
+    program_8125(&mut c, &p).unwrap();
+    assert_eq!(c.read32(0x18).unwrap(), 0x90000004);
+    assert_eq!(c.read32(0x20).unwrap(), 0x90010004);
+    assert_eq!(c.read16(4).unwrap(), 0);
+    let busy = 0x90010000..0x90011000;
+    assert!(plan_8125(word, &bars, core::slice::from_ref(&busy)).is_err());
+    assert!(plan_8125(0x0000_fff0, &bars, &[]).is_err());
+    assert!(plan_8125(0, &bars, &[]).is_err());
+    bars[4] = mem(0x100000);
+    assert!(plan_8125(word, &bars, &[]).is_err());
+    bars[4] = Some(p[1].1);
+    assert!(plan_8125(word, &bars, &[]).is_err());
 }
 
 /// Only recover a missing RTL8125 register BAR. Resource ownership, host

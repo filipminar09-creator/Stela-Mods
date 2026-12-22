@@ -1688,6 +1688,71 @@ fn network_handoff(handoff: &Handoff) -> Handoff {
     }
 }
 
+/// A late RTL8125 can use the existing non-prefetchable window of a
+/// dedicated downstream port. Never reopen a closed route or move peers.
+fn rtl8125_windows(scanned: &mut [Vec<Function>]) -> Vec<(Address, u32)> {
+    use crate::bus::pci::ConfigSpace;
+    let mut windows = Vec::new();
+    let targets: Vec<_> = scanned
+        .iter()
+        .flatten()
+        .filter(|f| {
+            (f.vendor, f.device) == (0x10ec, 0x8125)
+                && f.class == [2, 0, 0]
+                && f.address.bus != 0
+                && f.address.device == 0
+                && f.address.function == 0
+        })
+        .map(|f| f.address)
+        .collect();
+    for target in targets {
+        if scanned
+            .iter()
+            .flatten()
+            .filter(|f| f.address.segment == target.segment && f.address.bus == target.bus)
+            .count()
+            != 1
+        {
+            continue;
+        }
+        let mut candidate = None;
+        for f in scanned
+            .iter_mut()
+            .flatten()
+            .filter(|f| f.address.segment == target.segment && f.class[..2] == [6, 4])
+        {
+            let primary = f.address.bus;
+            let c = f.config();
+            let Ok(route) = c.read32(0x18) else {
+                candidate = None;
+                break;
+            };
+            if (route >> 8) as u8 != target.bus {
+                continue;
+            }
+            if candidate.is_some()
+                || route as u8 != primary
+                || primary >= target.bus
+                || (route >> 16) as u8 != target.bus
+                || c.read8(0x0e).map(|h| h & 0x7f) != Ok(1)
+                || !matches!(c.read16(4), Ok(cmd) if cmd != u16::MAX && cmd & 2 != 0)
+            {
+                candidate = None;
+                break;
+            }
+            let Ok(word) = c.read32(0x20) else {
+                candidate = None;
+                break;
+            };
+            candidate = Some(word);
+        }
+        if let Some(word) = candidate {
+            windows.push((target, word));
+        }
+    }
+    windows
+}
+
 /// [`probe_with_provider`], with `observer` told of each start.
 ///
 /// # Safety
@@ -1799,6 +1864,11 @@ pub unsafe fn probe_observed(
             }
         }
     }
+    let rtl_windows = if pci_scan_complete && legacy_pci_writes && services.is_some() {
+        rtl8125_windows(&mut scanned)
+    } else {
+        Vec::new()
+    };
     let (scanned, mut first_pending) = first_of(scanned, observer.first());
     let mut seen = 0usize;
     for found in scanned {
@@ -2180,6 +2250,10 @@ pub unsafe fn probe_observed(
                         dma,
                         firmware,
                         minimum.clone(),
+                        rtl_windows
+                            .iter()
+                            .find(|(a, _)| *a == address)
+                            .map(|(_, word)| *word),
                         |bar| {
                             services
                                 .ok_or_else(|| {

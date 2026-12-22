@@ -1489,6 +1489,75 @@ impl Source {
         }
     }
 
+    /// Before freezing Type 1 windows, recover the dedicated B650 port of
+    /// a late, still disabled NIC. No other bridge or bus number is changed.
+    /// # Safety
+    /// Same exclusive pre-census interval as contain_pci.
+    unsafe fn rtl8125_port(&self) -> Result<(), Error> {
+        use stela_drivers::net::realtek::bridge::{self, PORT};
+        let wire = self.platform.wire();
+        if !self.before_census() || !stela_boot_core::ecam::root_decodes(wire.roots(), 0, 10) {
+            return Ok(());
+        }
+        // SAFETY: the boot CPU owns the entire fabric. The reader retires
+        // its last temporary map before any writable scope is opened.
+        let result = unsafe {
+            self.with_config_inventory(|ecam, reader| {
+                Ok::<_, Error>(bridge::plan(
+                    |addr, offset| reader.read32(addr, offset).ok(),
+                    |start, end| {
+                        let roots = wire.roots().iter().filter(|r| r.space == 0).map(|r| {
+                            aperture::BusWindow {
+                                segment: r.segment,
+                                minimum: r.minimum,
+                                maximum: r.maximum,
+                                translation: r.translation,
+                            }
+                        });
+                        aperture::bar_physical(roots, 0, start, end - start) == Some(start)
+                            && wire.excludes_memory(start, end)
+                            && !ecam
+                                .iter()
+                                .any(|e| e.range().start < end && start < e.range().end)
+                    },
+                ))
+            })
+        }?;
+        let plan = match result {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(()),
+            Err(reason) => {
+                crate::output::arguments(format_args!(
+                    "HOST RTL8125 bridge {PORT} left unchanged: {reason}\n"
+                ));
+                return Ok(());
+            }
+        };
+        let (_, span) = self.config_page(PORT)?;
+        // SAFETY: the read-only inventory is withdrawn. No function has
+        // been published, and this one scoped owner holds the port.
+        let mut scope = unsafe { ConfigScope::open_as(self, span, Protection::ReadWrite) }?;
+        let changed = bridge::apply(plan, |offset, width, value| {
+            if let Some(value) = value {
+                scope.write(offset, width, value).ok()?;
+            }
+            scope.read(offset, width).ok()
+        });
+        // SAFETY: all accesses above completed synchronously.
+        unsafe { scope.retire() }?;
+        match changed {
+            Ok(()) => crate::output::arguments(format_args!(
+                "HOST RTL8125 bridge {PORT} memory window {:#010x} -> {:#010x} verified before containment\n",
+                plan.old_word, plan.new_word
+            )),
+            Err(true) => crate::output::arguments(format_args!(
+                "HOST RTL8125 bridge {PORT} window refused, original state retained\n"
+            )),
+            Err(false) => return Err(Error::InvalidPlatformReply),
+        }
+        Ok(())
+    }
+
     /// Contain the captured fabric once and park each original configuration.
     /// The return value qualifies PCI-level controls for remapper takeover.
     /// `progress` is called as each function's stop ends.
@@ -1501,6 +1570,9 @@ impl Source {
         tsc_hz: u64,
         progress: impl Fn(),
     ) -> Result<ContainedPci<'_>, ContainmentError> {
+        // SAFETY: same exclusion as the census below. The routing seal
+        // subsequently covers the final window and remains in force.
+        unsafe { self.rtl8125_port() }?;
         {
             let mut cohort = self.pci_slots.0.borrow_mut();
             match &*cohort {
